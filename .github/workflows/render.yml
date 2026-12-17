@@ -1,0 +1,70 @@
+name: Render video Ti
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Ekstrak zip proyek
+        run: unzip -q -o "*.zip"
+
+      - name: Pustaka sistem untuk Chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
+            libasound2 libpango-1.0-0 libcairo2 libxshmfence1 fonts-liberation
+
+      - name: Setup npm dan Python
+        working-directory: blocky-studio
+        run: |
+          npm install
+          npm rebuild esbuild
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+
+      - name: Selaraskan kata dengan suara
+        working-directory: blocky-studio
+        env:
+          ALIGN_LANG: id
+        run: .venv/bin/python scripts/align.py projects/ti/audio/narration.wav projects/ti/script.txt projects/ti/words.json
+
+      - name: Bentuk final.json dan sounds.json
+        working-directory: blocky-studio
+        run: npx tsx scripts/build-video.ts projects/ti
+
+      - name: Mixing suara
+        working-directory: blocky-studio
+        run: |
+          mkdir -p public/audio
+          .venv/bin/python scripts/mix_audio.py projects/ti/audio/narration.wav projects/ti/words.json public/audio/ti.wav --sounds projects/ti/sounds.json --sfx-dir sfx
+
+      - name: Render video
+        working-directory: blocky-studio
+        run: |
+          mkdir -p out
+          npx remotion render src/index.ts Final out/ti.mp4 --props=projects/ti/final.json --gl=swangle --crf=16 --concurrency=2 --timeout=180000
+
+      - name: Simpan hasil
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ti-hasil
+          path: |
+            blocky-studio/out/ti.mp4
+            blocky-studio/projects/ti/words.json
+            blocky-studio/projects/ti/final.json
+          if-no-files-found: warn
