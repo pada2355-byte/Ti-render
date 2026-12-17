@@ -2,18 +2,25 @@ name: Render video Ti
 
 on:
   workflow_dispatch:
+    inputs:
+      scale:
+        description: "Supersampling (2 = paling halus tapi lambat, 1.5 = seimbang, 1 = tercepat)"
+        default: "1.5"
+      chunks:
+        description: "Jumlah potongan paralel"
+        default: "20"
 
 jobs:
-  render:
+  prep:
     runs-on: ubuntu-22.04
-    timeout-minutes: 350
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -21,18 +28,10 @@ jobs:
       - name: Ekstrak zip proyek
         run: unzip -q -o "*.zip"
 
-      - name: Pustaka sistem untuk Chrome
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
-            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
-            libasound2 libpango-1.0-0 libcairo2 libxshmfence1 fonts-liberation
-
       - name: Setup npm dan Python
         working-directory: blocky-studio
         run: |
           npm install
-          npm rebuild esbuild
           python -m venv .venv
           .venv/bin/python -m pip install -r requirements.txt
 
@@ -52,19 +51,119 @@ jobs:
           mkdir -p public/audio
           .venv/bin/python scripts/mix_audio.py projects/ti/audio/narration.wav projects/ti/words.json public/audio/ti.wav --sounds projects/ti/sounds.json --sfx-dir sfx
 
-      - name: Render video
+      - name: Rencana potongan
+        id: plan
+        working-directory: blocky-studio
+        env:
+          SCALE: ${{ inputs.scale }}
+          CHUNKS: ${{ inputs.chunks }}
+        run: |
+          python - <<'PYEOF'
+          import json, math, os
+          p = "projects/ti/final.json"
+          d = json.load(open(p))
+          d["scale"] = float(os.environ["SCALE"])
+          json.dump(d, open(p, "w"))
+          total = sum(s["frames"] for s in d["shots"]["shots"])
+          n = int(os.environ["CHUNKS"])
+          size = math.ceil(total / n)
+          inc = []
+          for i in range(n):
+              a = i * size
+              b = min(total - 1, a + size - 1)
+              if a > b:
+                  break
+              inc.append({"idx": "%02d" % i, "start": a, "end": b})
+          print("total frames", total, "chunks", len(inc))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": inc}) + "\n")
+          PYEOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: props
+          path: blocky-studio/projects/ti/final.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: blocky-studio/public/audio/ti.wav
+
+  chunk:
+    needs: prep
+    runs-on: ubuntu-22.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.prep.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Ekstrak zip proyek
+        run: unzip -q -o "*.zip"
+
+      - name: Pustaka sistem untuk Chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
+            libasound2 libpango-1.0-0 libcairo2 libxshmfence1 fonts-liberation
+
+      - name: Setup npm
+        working-directory: blocky-studio
+        run: |
+          npm install
+          npm rebuild esbuild
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: props
+          path: blocky-studio/projects/ti
+
+      - name: Render potongan ${{ matrix.idx }}
         working-directory: blocky-studio
         run: |
           mkdir -p out
-          npx remotion render src/index.ts Final out/ti.mp4 --props=projects/ti/final.json --gl=swangle --crf=16 --concurrency=2 --timeout=180000
+          npx remotion render src/index.ts Final out/part-${{ matrix.idx }}.mp4 \
+            --props=projects/ti/final.json --frames=${{ matrix.start }}-${{ matrix.end }} \
+            --muted --codec=h264 --gl=swangle --crf=16 --concurrency=2 --timeout=180000
 
-      - name: Simpan hasil
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: ti-hasil
-          path: |
-            blocky-studio/out/ti.mp4
-            blocky-studio/projects/ti/words.json
-            blocky-studio/projects/ti/final.json
-          if-no-files-found: warn
+          name: part-${{ matrix.idx }}
+          path: blocky-studio/out/part-${{ matrix.idx }}.mp4
+
+  gabung:
+    needs: chunk
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Pasang ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: audio
+          path: audio
+
+      - name: Gabung potongan dan tambahkan suara
+        run: |
+          ls -l parts audio
+          for f in $(ls parts/part-*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          cat list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy video_only.mp4
+          ffmpeg -y -i video_only.mp4 -i audio/ti.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k ti.mp4
+          ffprobe -v error -show_entries format=duration -of default=nw=1 ti.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ti-video-final
+          path: ti.mp4
